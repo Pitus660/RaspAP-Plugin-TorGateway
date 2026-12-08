@@ -18,7 +18,7 @@ For RaspAP installed outside `/var/www/html`, pass `--webroot /path/to/raspap` t
 ## Use from the web panel
 
 1. Open **Tor Gateway → Routing**.
-2. Select **Off**, **Selected devices**, or **All hotspot devices**. In Selected devices mode, check the clients to route by their Wi-Fi MAC. Known selections stay visible if a client disconnects.
+2. Select **Off**, **Selected devices**, or **All hotspot devices**. Choose individual clients in **Selected devices** mode. **All hotspot devices** checks and locks every checkbox. Switching back to **Selected devices** restores the saved selection. Known selections stay visible if a client disconnects.
 3. Click **Apply routing**. Refresh the status until Tor shows **Connected**.
 4. Open [Tor Check](https://check.torproject.org/) from a selected client and a regular client to compare. For a first check on a phone, make sure it is using this Wi-Fi for Internet access.
 
@@ -27,6 +27,14 @@ The gateway routes IPv4 TCP via Tor and sends ordinary IPv4 UDP DNS queries to T
 Use **Tailscale exceptions** for exact private IPv4 addresses or subnets that the router already reaches via `tailscale0`. These destinations can bypass Tor only when Linux is actually forwarding them through that interface. DNS remains subject to Tor policy. The exceptions do not set up Tailscale route advertisement, acceptance, or permissions.
 
 Use **Tor Gateway → About** to check the installed version and install newer plugin versions from this repository. An update keeps the chosen policy and the saved device list.
+
+## Circuits and logs
+
+Open **Tor Gateway → Circuits** as a RaspAP administrator to view the gateway's current circuits and each relay's nickname and fingerprint in path order. Standard three-hop exit circuits show the guard, middle, and exit roles.
+
+**Request new circuit** asks Tor to use fresh circuits for future connections from devices using the gateway. Existing connections keep their circuits. Tor can rate-limit requests and may pick a relay it has used before.
+
+Open **Tor Gateway → Logs** for recent messages from the Tor Gateway and firewall services. Select **Refresh logs** to check for new entries.
 
 ## Scope and troubleshooting
 

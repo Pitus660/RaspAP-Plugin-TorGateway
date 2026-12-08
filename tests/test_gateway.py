@@ -1,9 +1,11 @@
 import importlib.util
+from io import BytesIO
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 spec = importlib.util.spec_from_file_location("gateway", Path(__file__).parents[1] / "libexec/gateway.py")
 gateway = importlib.util.module_from_spec(spec)
@@ -56,3 +58,66 @@ class PolicyTests(unittest.TestCase):
                     gateway.save(desired)
                     apply.assert_called_once_with(desired)
                 self.assertEqual(gateway.saved_policy(), desired)
+
+    def test_select_all_and_off_preserve_the_device_list(self):
+        existing = gateway.normalize({"mode": "selected", "interface": "wlan0", "clients": [MAC]})
+        for mode in ("all", "off"):
+            request = json.dumps({"action": "save", "mode": mode}).encode()
+            with self.subTest(mode=mode), patch.multiple(
+                gateway, saved_policy=lambda: existing, hotspot=lambda: ("wlan0", None),
+            ), patch.object(gateway.sys, "stdin", SimpleNamespace(buffer=BytesIO(request))), \
+                patch.object(gateway, "save") as save, patch.object(gateway, "run") as run:
+                run.return_value.returncode = 0
+                gateway.web()
+                save.assert_called_once_with(existing | {"mode": mode})
+
+
+class ControlTests(unittest.TestCase):
+    def test_reads_circuits_and_preserves_relay_order(self):
+        guard, middle, exit_relay = ("A" * 40, "B" * 40, "C" * 40)
+        reply = (
+            "250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100 TAG=done\r\n"
+            "250+circuit-status=\r\n"
+            f"512 BUILT ${guard}~Guard,${middle}=Middle,${exit_relay} PURPOSE=GENERAL\r\n"
+            f"22 BUILT ${guard}~Guard BUILD_FLAGS=IS_INTERNAL PURPOSE=GENERAL\r\n"
+            "99 LAUNCHED PURPOSE=GENERAL\r\n"
+            ".\r\n250 OK\r\n"
+        )
+        code, items = gateway.control_reply(BytesIO(reply.encode()))
+        self.assertEqual(code, 250)
+        self.assertEqual(gateway.bootstrap_progress(items), 100)
+        public, building, internal = gateway.parse_circuits(items)
+        self.assertTrue(public["public_path"])
+        self.assertEqual([relay["fingerprint"] for relay in public["relays"]], [guard, middle, exit_relay])
+        self.assertEqual([relay["name"] for relay in public["relays"]], ["Guard", "Middle", ""])
+        self.assertEqual(building["relays"], [])
+        self.assertFalse(internal["public_path"])
+
+    def test_bad_reply_does_not_partially_succeed(self):
+        for payload in (b"250+circuit-status=\r\n123 BUILT\r\n", b"250 OK", b"bad\r\n"):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                gateway.control_reply(BytesIO(payload))
+
+    def test_new_circuit_requests_newnym_only_after_bootstrap(self):
+        with patch.object(gateway, "saved_policy", return_value={"mode": "all"}):
+            with patch.object(gateway, "tor_command", side_effect=[
+                ["status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100 TAG=done", "OK"], ["OK"],
+            ]) as command:
+                self.assertIn("future connections", gateway.new_circuit()["message"])
+                self.assertEqual(command.call_args_list, [
+                    call("GETINFO status/bootstrap-phase"), call("SIGNAL NEWNYM"),
+                ])
+            with patch.object(gateway, "tor_command", return_value=[
+                "status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=10 TAG=conn", "OK",
+            ]) as command, self.assertRaises(ValueError):
+                try:
+                    gateway.new_circuit()
+                finally:
+                    command.assert_called_once_with("GETINFO status/bootstrap-phase")
+
+    def test_journal_is_limited_to_gateway_services(self):
+        with patch.object(gateway, "run", return_value=SimpleNamespace(stdout="tor output")) as run:
+            self.assertEqual(gateway.service_logs(), {"logs": "tor output"})
+            run.assert_called_once_with(gateway.JOURNALCTL, "--no-pager", "--quiet", "--utc",
+                                        "--output=short-iso", "--lines=120", "--unit",
+                                        gateway.SERVICE, "--unit", gateway.FIREWALL_SERVICE)

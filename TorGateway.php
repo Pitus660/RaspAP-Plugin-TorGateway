@@ -35,11 +35,14 @@ final class TorGateway implements PluginInterface
         }
         $route = self::ROUTE;
         $repository = self::REPOSITORY;
-        $tab = ($_GET['tab'] ?? null) === 'about' ? 'about' : 'routing';
+        $tab = $_GET['tab'] ?? 'routing';
+        if (!in_array($tab, ['routing', 'circuits', 'logs', 'about'], true)) {
+            $tab = 'routing';
+        }
         $auth = RASPI_AUTH_ENABLED ? new HTTPAuth() : null;
         $canView = $auth !== null && $auth->isLogged();
-        $canChange = $canView && !RASPI_MONITOR_ENABLED
-            && (!method_exists($auth, 'isNonPrivileged') || !$auth->isNonPrivileged());
+        $isAdmin = $canView && (!method_exists($auth, 'isNonPrivileged') || !$auth->isNonPrivileged());
+        $canChange = $isAdmin && !RASPI_MONITOR_ENABLED;
         $installed = self::version((string) file_get_contents(__DIR__ . '/manifest.json'));
         $remote = $data = $notice = $error = null;
 
@@ -61,6 +64,8 @@ final class TorGateway implements PluginInterface
                         'action' => 'save', 'mode' => $mode, 'clients' => array_values($clients),
                         'tailnet' => preg_split('/[\s,]+/', trim($tailnet), -1, PREG_SPLIT_NO_EMPTY),
                     ])['message'];
+                } elseif ($tab === 'circuits' && $operation === 'new-circuit') {
+                    $notice = self::worker(['action' => 'new-circuit'])['message'];
                 } elseif ($tab === 'about' && $operation === 'update') {
                     [$code, $output] = self::execute(['/usr/bin/sudo', '-n', self::UPDATE]);
                     if ($code !== 0) {
@@ -75,9 +80,14 @@ final class TorGateway implements PluginInterface
             $error = $exception->getMessage();
         }
 
-        if ($canView && $tab === 'routing') {
+        $viewAction = match ($tab) {
+            'routing' => $canView ? 'status' : null,
+            'circuits', 'logs' => $isAdmin ? $tab : null,
+            default => null,
+        };
+        if ($viewAction !== null) {
             try {
-                $data = self::worker(['action' => 'status']);
+                $data = self::worker(['action' => $viewAction]);
             } catch (RuntimeException $exception) {
                 $error ??= $exception->getMessage();
             }
@@ -94,7 +104,7 @@ final class TorGateway implements PluginInterface
             }
         }
         echo $this->renderTemplate('main', compact(
-            'route', 'repository', 'tab', 'canView', 'canChange', 'data', 'notice', 'error', 'installed', 'remote'
+            'route', 'repository', 'tab', 'canView', 'isAdmin', 'canChange', 'data', 'notice', 'error', 'installed', 'remote'
         ));
         return true;
     }

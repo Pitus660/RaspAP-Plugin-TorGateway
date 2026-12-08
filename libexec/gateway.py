@@ -5,8 +5,10 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,13 +22,16 @@ NFT = "/usr/sbin/nft"
 IP = "/usr/sbin/ip"
 IW = "/usr/sbin/iw"
 SYSTEMCTL = "/usr/bin/systemctl"
+JOURNALCTL = "/usr/bin/journalctl"
 SERVICE = "raspap-tor-gateway.service"
+FIREWALL_SERVICE = "raspap-tor-gateway-firewall.service"
 TABLE = "raspap_tor_gateway"
 TRANS_PORT = 19040
 DNS_PORT = 19053
 MODES = {"off", "selected", "all"}
 MAC = re.compile(r"(?:[a-f0-9]{2}:){5}[a-f0-9]{2}")
 INTERFACE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}")
+RELAY = re.compile(r"\$([a-fA-F0-9]{40})(?:[~=]([a-zA-Z0-9]{1,19}))?")
 TAILNET_RANGES = tuple(map(ipaddress.IPv4Network, (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
 )))
@@ -213,21 +218,122 @@ def save(policy):
             path.unlink(missing_ok=True)
 
 
+def control_reply(response):
+    remaining = 512 * 1024
+
+    def line():
+        nonlocal remaining
+        raw = response.readline(remaining + 1)
+        remaining -= len(raw)
+        if remaining < 0 or not raw.endswith(b"\r\n"):
+            raise ValueError("Incomplete or oversized reply from Tor.")
+        return raw[:-2].decode("utf-8", errors="replace")
+
+    items = []
+    while True:
+        header = line()
+        if not re.match(r"^[0-9]{3}[ +\-]", header):
+            raise ValueError("Invalid reply from Tor.")
+        code = int(header[:3])
+        separator = header[3]
+        items.append(header[4:])
+        if separator == " ":
+            return code, items
+        if separator == "+":
+            for entry in iter(line, "."):
+                items.append(entry[1:] if entry.startswith("..") else entry)
+
+
+def tor_command(command):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(TOR_RUN / "control.authcookie", flags), "rb") as auth:
+        metadata = os.fstat(auth.fileno())
+        tor_user = pwd.getpwnam("debian-tor")
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != tor_user.pw_uid:
+            raise ValueError("Invalid Tor control cookie.")
+        cookie = auth.read(33)
+    if len(cookie) != 32:
+        raise ValueError("Invalid Tor control cookie.")
+
+    with socket.socket(socket.AF_UNIX) as control:
+        control.settimeout(1)
+        control.connect(str(TOR_RUN / "control"))
+        with control.makefile("rb") as response:
+            control.sendall(f"AUTHENTICATE {cookie.hex()}\r\n".encode())
+            if control_reply(response)[0] != 250:
+                raise ValueError("Could not authenticate to the Tor control socket.")
+            control.sendall(f"{command}\r\n".encode())
+            code, items = control_reply(response)
+            if code != 250:
+                raise ValueError(f"Tor rejected the request (control status {code}).")
+            return items
+
+
+def bootstrap_progress(items):
+    for item in items:
+        if item.startswith("status/bootstrap-phase="):
+            match = re.search(r"\bPROGRESS=(\d{1,3})\b", item)
+            if match:
+                return int(match[1])
+    return None
+
+
 def tor_progress():
     try:
-        cookie = (TOR_RUN / "control.authcookie").read_bytes()
-        with socket.socket(socket.AF_UNIX) as control:
-            control.settimeout(1)
-            control.connect(str(TOR_RUN / "control"))
-            control.sendall(f"AUTHENTICATE {cookie.hex()}\r\nGETINFO status/bootstrap-phase\r\nQUIT\r\n".encode())
-            with control.makefile("rb") as response:
-                for line in response:
-                    match = re.search(rb"^250-status/bootstrap-phase=.+ PROGRESS=(\d{1,3})(?: |\r)", line)
-                    if match:
-                        return int(match[1])
+        return bootstrap_progress(tor_command("GETINFO status/bootstrap-phase"))
+    except (OSError, ValueError):
+        return None
+
+
+def parse_circuits(items):
+    circuits = []
+    for item in items:
+        fields = item.split()
+        if len(fields) < 2 or not fields[0].isascii() or not fields[0].isdigit():
+            continue
+        metadata = dict(field.split("=", 1) for field in fields[2:] if not field.startswith("$") and "=" in field)
+        relays = []
+        if len(fields) > 2 and fields[2].startswith("$"):
+            for entry in fields[2].split(","):
+                match = RELAY.fullmatch(entry)
+                if match is None:
+                    relays = []
+                    break
+                identity, name = match.groups()
+                relays.append({"fingerprint": identity.upper(), "name": name or ""})
+        purpose = metadata.get("PURPOSE", "")
+        is_public_path = purpose == "GENERAL" and len(relays) == 3 and not (
+            {"IS_INTERNAL", "ONEHOP_TUNNEL"} & set(metadata.get("BUILD_FLAGS", "").split(","))
+        )
+        circuits.append({"id": fields[0], "status": fields[1], "purpose": purpose,
+                         "public_path": is_public_path, "relays": relays})
+    return sorted(circuits, key=lambda circuit: int(circuit["id"]), reverse=True)
+
+
+def circuit_status():
+    if saved_policy()["mode"] == "off":
+        return {"progress": None, "circuits": [], "issue": "Tor routing is off."}
+    try:
+        items = tor_command("GETINFO status/bootstrap-phase circuit-status")
     except OSError:
-        pass
-    return None
+        return {"progress": None, "circuits": [], "issue": "Tor's control socket is unavailable. Check Logs."}
+    return {"progress": bootstrap_progress(items), "circuits": parse_circuits(items), "issue": None}
+
+
+def new_circuit():
+    if saved_policy()["mode"] == "off" or tor_progress() != 100:
+        raise ValueError("Wait for Tor to connect before requesting a new circuit.")
+    try:
+        tor_command("SIGNAL NEWNYM")
+    except OSError as error:
+        raise ValueError("Tor's control socket is unavailable. Check Logs.") from error
+    return {"message": "New circuit requested for future connections."}
+
+
+def service_logs():
+    journal = run(JOURNALCTL, "--no-pager", "--quiet", "--utc", "--output=short-iso",
+                  "--lines=120", "--unit", SERVICE, "--unit", FIREWALL_SERVICE)
+    return {"logs": journal.stdout[-65536:]}
 
 
 def status():
@@ -260,10 +366,18 @@ def web():
     action = request.get("action")
     if action == "status":
         return status()
+    if action == "circuits":
+        return circuit_status()
+    if action == "new-circuit":
+        return new_circuit()
+    if action == "logs":
+        return service_logs()
     if action != "save":
         raise ValueError("Invalid action.")
     interface, issue = hotspot()
     request["interface"] = interface
+    if request.get("mode") in ("off", "all"):
+        request["clients"] = saved_policy()["clients"]
     policy = normalize(request)
     if policy["mode"] != "off" and issue:
         raise ValueError(issue)

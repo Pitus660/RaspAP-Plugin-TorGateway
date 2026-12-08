@@ -16,7 +16,9 @@ jobs:
           php -l TorGateway.php
           php -l templates/main.php
           php -l libexec/loader.php
-          for script in install.sh libexec/update.sh tests/linux-routing.sh; do bash -n "$script"; done
+          php tests/render-routing.php
+          for script in install.sh libexec/update.sh tests/linux-routing.sh tests/linux-control.sh; do bash -n "$script"; done
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends tor nftables iproute2
       - run: tor --verify-config -f config/torrc --DataDirectory "$(mktemp -d)"
       - run: sudo bash tests/linux-routing.sh
+      - run: sudo bash tests/linux-control.sh
