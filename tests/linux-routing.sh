@@ -16,6 +16,14 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
+report_failure() {
+    echo "Routing check failed at line $1: $2" >&2
+    ip netns exec "$router" nft list ruleset >&2 || true
+    for log in "$work"/*.log; do
+        if [[ -f $log ]]; then cat "$log" >&2; fi
+    done
+}
+trap 'report_failure "$LINENO" "$BASH_COMMAND"' ERR
 
 for ns in "$router" "$client" "$uplink"; do
     ip netns add "$ns"
@@ -42,13 +50,14 @@ ip -n "$client" -6 route add fd78::/64 via fd77::1
 ip -n "$uplink" -6 route add fd77::/64 via fd78::1
 ip netns exec "$router" sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 
-printf 'direct\n' > "$work/direct"
-printf 'tor\n' > "$work/tor"
-ip netns exec "$uplink" python3 -m http.server 8080 --bind 0.0.0.0 --directory "$work" >/dev/null 2>&1 &
-ip netns exec "$router" python3 -m http.server 19040 --bind 0.0.0.0 --directory "$work" >/dev/null 2>&1 &
+mkdir "$work/direct" "$work/tor"
+printf 'direct\n' > "$work/direct/index.html"
+printf 'tor\n' > "$work/tor/index.html"
+ip netns exec "$uplink" python3 -m http.server 8080 --bind 0.0.0.0 --directory "$work/direct" >"$work/uplink.log" 2>&1 &
+ip netns exec "$router" python3 -m http.server 19040 --bind 0.0.0.0 --directory "$work/tor" >"$work/tor.log" 2>&1 &
 tor_pid=$!
-ip netns exec "$router" python3 -m http.server 8000 --bind 0.0.0.0 --directory "$work" >/dev/null 2>&1 &
-ip netns exec "$uplink" python3 -m http.server 8081 --bind :: --directory "$work" >/dev/null 2>&1 &
+ip netns exec "$router" python3 -m http.server 8000 --bind 0.0.0.0 --directory "$work/direct" >"$work/router.log" 2>&1 &
+ip netns exec "$uplink" python3 -m http.server 8081 --bind :: --directory "$work/direct" >"$work/uplink6.log" 2>&1 &
 ip netns exec "$router" python3 -c 'import socket; s=socket.socket(type=socket.SOCK_DGRAM); s.bind(("0.0.0.0",19053)); _, peer=s.recvfrom(1024); s.sendto(b"tor-dns",peer)' &
 ip netns exec "$uplink" python3 -c 'import socket; s=socket.socket(type=socket.SOCK_DGRAM); s.bind(("0.0.0.0",8082)); _, peer=s.recvfrom(1024); s.sendto(b"direct-udp",peer)' &
 sleep 1
@@ -70,17 +79,19 @@ gateway.apply_rules(gateway.normalize({
 PY
 }
 
+echo 'Testing ordinary forwarding'
 configure off '' ''
-test "$(get http://192.168.77.2:8080/direct)" = direct
-test "$(get 'http://[fd78::2]:8081/direct')" = direct
-if get http://10.77.0.1:19040/tor; then exit 1; fi
+test "$(get http://192.168.77.2:8080/)" = direct
+test "$(get 'http://[fd78::2]:8081/')" = direct
+if get http://10.77.0.1:19040/; then exit 1; fi
 
+echo 'Testing selected device routing'
 configure selected 02:00:00:00:00:03 ''
-test "$(get http://192.168.77.2:8080/direct)" = direct
+test "$(get http://192.168.77.2:8080/)" = direct
 configure selected 02:00:00:00:00:02 ''
-test "$(get http://192.168.77.2:8080/tor)" = tor
-test "$(get http://10.77.0.1:8000/direct)" = direct
-if get 'http://[fd78::2]:8081/direct'; then exit 1; fi
+test "$(get http://192.168.77.2:8080/)" = tor
+test "$(get http://10.77.0.1:8000/)" = direct
+if get 'http://[fd78::2]:8081/'; then exit 1; fi
 ip netns exec "$client" python3 - <<'PY'
 import socket
 s = socket.socket(type=socket.SOCK_DGRAM)
@@ -96,12 +107,13 @@ else:
     raise AssertionError("UDP escaped from a selected client")
 PY
 
+echo 'Testing Tailscale exceptions and the Tor-down policy'
 configure all '' '192.168.77.2/32'
-test "$(get http://192.168.77.2:8080/direct)" = direct
+test "$(get http://192.168.77.2:8080/)" = direct
 configure all '' ''
 kill "$tor_pid"
 wait "$tor_pid" || true
-if get http://192.168.77.2:8080/direct; then exit 1; fi
+if get http://192.168.77.2:8080/; then exit 1; fi
 configure off '' ''
-test "$(get http://192.168.77.2:8080/direct)" = direct
+test "$(get http://192.168.77.2:8080/)" = direct
 echo 'Verified client selection, TCP and DNS redirection, IPv6/UDP blocking, Tailscale scope and Tor shutdown.'
