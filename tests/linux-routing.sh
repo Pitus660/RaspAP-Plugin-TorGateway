@@ -19,6 +19,11 @@ trap cleanup EXIT
 report_failure() {
     echo "Routing check failed at line $1: $2" >&2
     ip netns exec "$router" nft list ruleset >&2 || true
+    for ns in "$router" "$client" "$uplink"; do
+        ip -n "$ns" -6 address show >&2
+        ip -n "$ns" -6 route show >&2
+        ip -n "$ns" -6 neigh show >&2
+    done
     for log in "$work"/*.log; do
         if [[ -f $log ]]; then cat "$log" >&2; fi
     done
@@ -32,6 +37,12 @@ done
 ip link add ap0 netns "$router" type veth peer name client0 netns "$client"
 ip link add tailscale0 netns "$router" type veth peer name uplink0 netns "$uplink"
 ip -n "$client" link set client0 address 02:00:00:00:00:02
+ip -n "$router" link set ap0 address 02:00:00:00:00:01
+ip -n "$router" link set tailscale0 address 02:00:00:00:01:01
+ip -n "$uplink" link set uplink0 address 02:00:00:00:01:02
+for ns in "$router" "$client" "$uplink"; do
+    ip netns exec "$ns" sysctl -qw net.ipv6.conf.all.disable_ipv6=0
+done
 ip -n "$router" address add 10.77.0.1/24 dev ap0
 ip -n "$router" address add 192.168.77.1/24 dev tailscale0
 ip -n "$client" address add 10.77.0.2/24 dev client0
@@ -49,6 +60,10 @@ ip -n "$uplink" route add 10.77.0.0/24 via 192.168.77.1
 ip -n "$client" -6 route add fd78::/64 via fd77::1
 ip -n "$uplink" -6 route add fd77::/64 via fd78::1
 ip netns exec "$router" sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+ip -n "$client" -6 neigh replace fd77::1 lladdr 02:00:00:00:00:01 nud permanent dev client0
+ip -n "$router" -6 neigh replace fd77::2 lladdr 02:00:00:00:00:02 nud permanent dev ap0
+ip -n "$router" -6 neigh replace fd78::2 lladdr 02:00:00:00:01:02 nud permanent dev tailscale0
+ip -n "$uplink" -6 neigh replace fd78::1 lladdr 02:00:00:00:01:01 nud permanent dev uplink0
 
 mkdir "$work/direct" "$work/tor"
 printf 'direct\n' > "$work/direct/index.html"
@@ -63,7 +78,7 @@ ip netns exec "$uplink" python3 -c 'import socket; s=socket.socket(type=socket.S
 sleep 1
 
 get() {
-    ip netns exec "$client" curl --noproxy '*' -fsS --max-time 1 "$1"
+    ip netns exec "$client" curl --noproxy '*' -fsS --max-time 3 "$1"
 }
 
 configure() {
