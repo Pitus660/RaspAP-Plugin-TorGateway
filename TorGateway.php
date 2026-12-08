@@ -85,12 +85,28 @@ final class TorGateway implements PluginInterface
             'circuits', 'logs' => $isAdmin ? $tab : null,
             default => null,
         };
+        $journalRequest = $tab === 'logs' && $isAdmin && ($_GET['journal'] ?? null) === '1';
         if ($viewAction !== null) {
             try {
-                $data = self::worker(['action' => $viewAction]);
+                $request = ['action' => $viewAction];
+                if ($viewAction === 'logs') {
+                    $limit = filter_var($_GET['lines'] ?? 100, FILTER_VALIDATE_INT, [
+                        'options' => ['min_range' => 1, 'max_range' => 500],
+                    ]);
+                    if ($limit === false) {
+                        throw new RuntimeException('Choose between 1 and 500 journal entries.');
+                    }
+                    $request['limit'] = $limit;
+                }
+                $data = self::worker($request);
             } catch (RuntimeException $exception) {
                 $error ??= $exception->getMessage();
             }
+        }
+        if ($journalRequest) {
+            $json = json_encode($error === null ? $data : ['error' => $error], JSON_INVALID_UTF8_SUBSTITUTE);
+            echo '<template id="tor-journal-data">' . htmlspecialchars($json, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</template>';
+            return true;
         }
         if ($canView && $tab === 'about') {
             try {

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import importlib.util
 from io import BytesIO
 import json
@@ -64,7 +65,7 @@ class PolicyTests(unittest.TestCase):
         for mode in ("all", "off"):
             request = json.dumps({"action": "save", "mode": mode}).encode()
             with self.subTest(mode=mode), patch.multiple(
-                gateway, saved_policy=lambda: existing, hotspot=lambda: ("wlan0", None),
+                gateway, saved_policy=lambda: existing, hotspot=lambda: ("wlan0", None), policy_lock=nullcontext,
             ), patch.object(gateway.sys, "stdin", SimpleNamespace(buffer=BytesIO(request))), \
                 patch.object(gateway, "save") as save, patch.object(gateway, "run") as run:
                 run.return_value.returncode = 0
@@ -116,8 +117,53 @@ class ControlTests(unittest.TestCase):
                     command.assert_called_once_with("GETINFO status/bootstrap-phase")
 
     def test_journal_is_limited_to_gateway_services(self):
-        with patch.object(gateway, "run", return_value=SimpleNamespace(stdout="tor output")) as run:
-            self.assertEqual(gateway.service_logs(), {"logs": "tor output"})
-            run.assert_called_once_with(gateway.JOURNALCTL, "--no-pager", "--quiet", "--utc",
-                                        "--output=short-iso", "--lines=120", "--unit",
+        raw = {"__REALTIME_TIMESTAMP": "1796687480100000", "PRIORITY": "4",
+               "MESSAGE": "tor\noutput", "UNIT": gateway.FIREWALL_SERVICE}
+        with patch.object(gateway, "run", return_value=SimpleNamespace(stdout=json.dumps(raw))) as run:
+            self.assertEqual(gateway.service_logs(50), {"entries": [{
+                "timestamp": 1796687480100, "priority": 4, "service": "Firewall", "message": "tor\noutput",
+            }]})
+            run.assert_called_once_with(gateway.JOURNALCTL, "--no-pager", "--quiet", "--output=json",
+                                        "--output-fields=__REALTIME_TIMESTAMP,PRIORITY,MESSAGE,_SYSTEMD_UNIT,UNIT",
+                                        "--lines=50", "--unit",
                                         gateway.SERVICE, "--unit", gateway.FIREWALL_SERVICE)
+        with self.assertRaises(ValueError):
+            gateway.service_logs(501)
+
+    def test_resolves_relay_addresses_and_country_from_tor(self):
+        identity = "A" * 40
+        replies = {
+            "GETINFO ns/id/" + identity: [
+                "r Relay digest 2026-12-08 14:00:00 192.0.2.19 443 0",
+                "a [2001:db8::1]:443",
+            ],
+            "GETINFO ip-to-country/192.0.2.19": ["ip-to-country/192.0.2.19=nl"],
+        }
+        self.assertEqual(gateway.relay_details(replies.__getitem__, identity, True), {
+            "addresses": ["192.0.2.19", "2001:db8::1"], "country": "NL",
+        })
+
+    def test_prioritizes_circuits_with_active_streams(self):
+        streams = gateway.active_streams(["1 SUCCEEDED 72 example.org:443", "2 NEW 0 ignored",
+                                          "3 SENTCONNECT 73 another.example:443"])
+        circuits = [
+            {"id": "73", "status": "BUILT", "public_path": True},
+            {"id": "72", "status": "BUILT", "public_path": True},
+            {"id": "83", "status": "BUILT", "public_path": False},
+        ]
+        exits, featured, in_use = gateway.highlight_exits(circuits, streams)
+        self.assertTrue(in_use)
+        self.assertEqual([c["id"] for c in exits], ["72", "73"])
+        self.assertEqual([c["id"] for c in featured], ["72"])
+        self.assertNotIn("example.org", repr((exits, featured)))
+
+    def test_fallback_uses_fixed_catalog_url_and_caches_results(self):
+        identity = "A" * 40
+        body = json.dumps({"relays": [{"fingerprint": identity, "country": "de"}]})
+        with tempfile.TemporaryDirectory() as directory, patch.object(gateway, "STATE", Path(directory)), \
+                patch.object(gateway, "run", return_value=SimpleNamespace(stdout=body)) as fetch:
+            self.assertEqual(gateway.catalog_countries(), {identity: "DE"})
+            self.assertEqual(gateway.catalog_countries(), {identity: "DE"})
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args[-1], gateway.COUNTRY_CATALOG)
+            self.assertNotIn(identity, gateway.COUNTRY_CATALOG)

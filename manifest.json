@@ -1,6 +1,6 @@
 {
   "name": "Tor Gateway",
-  "version": "v1.1.0",
+  "version": "v1.2.0",
   "description": "Route all or selected hotspot clients through Tor.",
   "author": "Tor Gateway contributors",
   "plugin_uri": "https://github.com/Pitus660/RaspAP-Plugin-TorGateway",

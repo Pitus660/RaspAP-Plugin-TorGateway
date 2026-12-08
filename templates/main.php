@@ -61,46 +61,236 @@ $aboutUrl = $routingUrl . '?tab=about';
         <?php elseif ($data['progress'] !== 100): ?>
           <p role="status">Connecting to Tor<?= $data['progress'] !== null ? ' (' . $escape($data['progress']) . '%)' : '' ?>.</p>
         <?php endif; ?>
-        <?php if ($data['circuits']): ?>
-          <div class="table-responsive">
-            <table class="table table-sm align-middle">
-              <thead><tr><th scope="col">Circuit</th><th scope="col">Status</th><th scope="col">Purpose</th><th scope="col">Relays in path order</th></tr></thead>
-              <tbody>
-                <?php foreach ($data['circuits'] as $circuit): ?>
-                  <tr>
-                    <th scope="row">#<?= $escape($circuit['id']) ?></th>
-                    <td><?= $escape($circuit['status']) ?></td>
-                    <td><?= $escape($circuit['purpose'] ?: '—') ?></td>
-                    <td>
-                      <?php if ($circuit['relays']): ?>
-                        <ul class="list-unstyled mb-0">
-                          <?php foreach ($circuit['relays'] as $index => $relay): ?>
-                            <?php $role = $circuit['public_path'] ? ['Guard', 'Middle', 'Exit'][$index] : 'Hop ' . ($index + 1); ?>
-                            <li><span class="text-muted"><?= $escape($role) ?></span>
-                              <?php if ($relay['name'] !== ''): ?><strong><?= $escape($relay['name']) ?></strong><?php endif; ?>
-                              <code><?= $escape($relay['fingerprint']) ?></code></li>
-                          <?php endforeach; ?>
-                        </ul>
-                      <?php else: ?>—<?php endif; ?>
-                    </td>
-                  </tr>
+        <?php
+        $exits = $data['exits'] ?? [];
+        $featured = $data['featured'] ?? [];
+        $exitCountries = [];
+        foreach ($featured as $circuit) {
+            $country = $circuit['relays'][array_key_last($circuit['relays'])]['country'] ?? null;
+            $exitCountries[$country ?? ''] = true;
+        }
+        $countryName = static fn (?string $code): string => $code === null ? 'Unknown country'
+            : '<span data-tor-country="' . $escape($code) . '">' . $escape($code) . '</span>';
+        $drawRelay = static function (array $relay, string $role) use ($escape, $countryName): void {
+            ?>
+            <li<?= $role === 'Exit relay' ? ' class="tor-exit-hop"' : '' ?>>
+              <span class="d-block small text-muted"><?= $escape($role) ?></span>
+              <strong><?= $countryName($relay['country'] ?? null) ?></strong>
+              <?php if ($relay['addresses']): ?>
+                <code class="d-block tor-relay-address"><?= $escape(implode(' · ', $relay['addresses'])) ?></code>
+              <?php endif; ?>
+              <span class="small text-muted" title="<?= $escape($relay['fingerprint']) ?>"><?= $escape($relay['name'] ?: $relay['fingerprint']) ?></span>
+            </li>
+            <?php
+        };
+        ?>
+        <style>
+          #tor-circuits .tor-path { list-style: none; padding-left: 1.35rem; margin: .75rem 0 0 .2rem; }
+          #tor-circuits .tor-path li { position: relative; padding: 0 0 1rem .9rem; border-left: 2px solid var(--bs-border-color, #b9bec5); overflow-wrap: anywhere; }
+          #tor-circuits .tor-path li:last-child { padding-bottom: 0; border-left-color: transparent; }
+          #tor-circuits .tor-path li::before { position: absolute; left: -.43rem; top: .35rem; width: .73rem; height: .73rem; border: 2px solid var(--bs-secondary-color, #697384); border-radius: 50%; background: var(--bs-body-bg, #fff); content: ""; }
+          #tor-circuits .tor-path .tor-exit-hop::before { border-color: var(--bs-success, #198754); background: var(--bs-success, #198754); }
+          #tor-circuits .tor-exit-hop strong { color: var(--bs-success-text-emphasis, #137044); }
+          #tor-circuits .tor-relay-address { color: var(--bs-secondary-color, #697384); }
+        </style>
+        <section id="tor-circuits">
+          <?php if ($featured): ?>
+            <div class="border border-success rounded p-3 mb-3">
+              <h2 class="h6 mb-2"><?= $data['in_use'] ? 'Exit countries in use' : 'Exit countries ready' ?></h2>
+              <div class="d-flex flex-wrap gap-3 align-items-center fs-5">
+                <?php foreach (array_keys($exitCountries) as $code): ?>
+                  <strong><?= $countryName($code !== '' ? $code : null) ?></strong>
                 <?php endforeach; ?>
-              </tbody>
-            </table>
+              </div>
+            </div>
+          <?php elseif ($data['issue'] === null && $data['progress'] === 100): ?>
+            <p>No exit circuit is ready yet. Open a site from a device using Tor and refresh this tab.</p>
+          <?php endif; ?>
+          <?php foreach ($exits as $index => $circuit): ?>
+            <?php $last = array_key_last($circuit['relays']); ?>
+            <details class="border rounded p-3 mb-2" <?= $index === 0 ? 'open' : '' ?>>
+              <summary>
+                <strong><?= $countryName($circuit['relays'][$last]['country']) ?></strong>
+                <span class="badge bg-<?= $circuit['streams'] ? 'success' : 'secondary' ?> ms-2"><?= $circuit['streams'] ? 'In use' : 'Ready' ?></span>
+                <span class="small text-muted ms-2">Circuit #<?= $escape($circuit['id']) ?></span>
+              </summary>
+              <ol class="tor-path">
+                <li><strong>This gateway</strong></li>
+                <?php foreach ($circuit['relays'] as $position => $relay): ?>
+                  <?php $drawRelay($relay, match ($position) { 0 => 'Guard relay', $last => 'Exit relay', default => 'Middle relay' }); ?>
+                <?php endforeach; ?>
+                <li><strong>Public internet</strong></li>
+              </ol>
+            </details>
+          <?php endforeach; ?>
+          <?php $other = array_filter($data['circuits'], static fn ($circuit) => !$circuit['public_path'] || $circuit['status'] !== 'BUILT'); ?>
+          <?php if ($other): ?>
+            <details class="mt-3">
+              <summary>Other circuits (<?= count($other) ?>)</summary>
+              <?php foreach ($other as $circuit): ?>
+                <details class="border rounded p-3 mt-2">
+                  <summary>Circuit #<?= $escape($circuit['id']) ?> · <?= $escape($circuit['status']) ?> <?= $escape($circuit['purpose']) ?></summary>
+                  <?php if ($circuit['relays']): ?>
+                    <ol class="tor-path">
+                      <?php foreach ($circuit['relays'] as $position => $relay): ?>
+                        <?php $drawRelay($relay, 'Hop ' . ($position + 1)); ?>
+                      <?php endforeach; ?>
+                    </ol>
+                  <?php endif; ?>
+                </details>
+              <?php endforeach; ?>
+            </details>
+          <?php endif; ?>
+        </section>
+        <script>
+          (() => {
+            const names = typeof Intl.DisplayNames === 'function' ? new Intl.DisplayNames(['en'], { type: 'region' }) : null;
+            for (const label of document.querySelectorAll('#tor-circuits [data-tor-country]')) {
+              const code = label.dataset.torCountry;
+              if (!/^[A-Z]{2}$/.test(code)) continue;
+              const name = names?.of(code);
+              label.textContent = String.fromCodePoint(...Array.from(code, letter => letter.charCodeAt(0) + 127397))
+                + ' ' + (name || code);
+            }
+          })();
+        </script>
+      <?php elseif ($tab === 'logs'): ?>
+        <section id="tor-journal" data-route="<?= $escape($logsUrl) ?>">
+          <style>
+            #tor-journal .tor-log-row { display: grid; grid-template-columns: 10rem 6rem 6rem minmax(0, 1fr); gap: .5rem; align-items: start; }
+            #tor-journal .tor-log-message { white-space: pre-wrap; overflow-wrap: anywhere; }
+            #tor-journal .tor-log-entry:nth-child(even) { background: var(--bs-tertiary-bg, rgba(127, 127, 127, .08)); }
+            @media (max-width: 767.98px) {
+              #tor-journal .tor-log-row { grid-template-columns: 1fr auto auto; }
+              #tor-journal .tor-log-message { grid-column: 1 / -1; }
+            }
+          </style>
+          <form class="d-flex flex-wrap align-items-end gap-3 mb-3">
+            <div><label class="form-label" for="tor-log-lines">Recent entries</label>
+              <input class="form-control" type="number" id="tor-log-lines" min="1" max="500" value="100" required></div>
+            <div><label class="form-label" for="tor-log-filter">Filter logs</label>
+              <input class="form-control" type="search" id="tor-log-filter" placeholder="Search messages or levels"></div>
+            <div><label class="form-label" for="tor-log-service">Service</label>
+              <select class="form-select" id="tor-log-service"><option value="">All services</option><option>Tor Gateway</option><option>Firewall</option></select></div>
+            <div class="form-check form-switch mb-2">
+              <input class="form-check-input" id="tor-log-live" type="checkbox" role="switch">
+              <label class="form-check-label" for="tor-log-live">Live refresh</label>
+            </div>
+            <button class="btn btn-outline-secondary" type="submit">Refresh</button>
+          </form>
+          <p class="small text-muted mb-2" id="tor-log-status" role="status"></p>
+          <div class="border rounded">
+            <div class="tor-log-row d-none d-md-grid px-3 py-2 border-bottom small fw-semibold" aria-hidden="true">
+              <span>Local time</span><span>Level</span><span>Service</span><span>Message</span>
+            </div>
+            <ol class="list-unstyled overflow-auto mb-0" style="max-height: 55vh" id="tor-log-output" tabindex="0" aria-label="Tor and firewall logs"></ol>
           </div>
-        <?php elseif ($data['issue'] === null && $data['progress'] === 100): ?>
-          <p>No circuits are available yet. Open a site from a device using Tor and refresh this tab.</p>
-        <?php endif; ?>
-      <?php elseif ($tab === 'logs' && $data !== null): ?>
-        <div class="d-flex flex-wrap gap-2 align-items-center mb-3">
-          <a class="btn btn-outline-secondary" href="<?= $escape($logsUrl) ?>">Refresh logs</a>
-          <span class="text-muted">Recent Tor Gateway and firewall messages (UTC)</span>
-        </div>
-        <?php if ($data['logs'] === ''): ?>
-          <p>No messages in the service journal yet.</p>
-        <?php else: ?>
-          <pre class="border rounded p-3 text-wrap" tabindex="0" aria-label="Tor Gateway and firewall logs"><?= $escape($data['logs']) ?></pre>
-        <?php endif; ?>
+          <template id="tor-journal-data"><?= $escape(json_encode($data ?? ['entries' => []], JSON_INVALID_UTF8_SUBSTITUTE)) ?></template>
+        </section>
+        <script>
+          (() => {
+            const panel = document.getElementById('tor-journal');
+            const form = panel.querySelector('form');
+            const lines = panel.querySelector('#tor-log-lines');
+            const filter = panel.querySelector('#tor-log-filter');
+            const source = panel.querySelector('#tor-log-service');
+            const live = panel.querySelector('#tor-log-live');
+            const output = panel.querySelector('#tor-log-output');
+            const status = panel.querySelector('#tor-log-status');
+            const levels = [
+              ['Emergency', 'danger'], ['Alert', 'danger'], ['Critical', 'danger'], ['Error', 'danger'],
+              ['Warning', 'warning text-dark'], ['Notice', 'info text-dark'], ['Info', 'secondary'], ['Debug', 'secondary']
+            ];
+            const time = new Intl.DateTimeFormat('en-GB', { dateStyle: 'short', timeStyle: 'medium' });
+            let entries = JSON.parse(panel.querySelector('#tor-journal-data').content.textContent).entries;
+            let snapshot;
+            let timer;
+            let request;
+
+            function render() {
+              const query = filter.value.trim().toLowerCase();
+              const matching = entries.filter(entry =>
+                (!source.value || source.value === entry.service) &&
+                [entry.message, levels[entry.priority]?.[0] ?? ''].some(value => value.toLowerCase().includes(query))
+              );
+              const next = JSON.stringify(matching);
+              if (next !== snapshot) {
+                const atEnd = output.scrollHeight - output.scrollTop - output.clientHeight < 16;
+                const rows = document.createDocumentFragment();
+                for (const entry of matching) {
+                  const row = document.createElement('li');
+                  row.className = 'tor-log-row tor-log-entry border-bottom px-3 py-2';
+                  const stamp = document.createElement('time');
+                  stamp.className = 'small text-muted text-nowrap';
+                  stamp.textContent = entry.timestamp === null ? '—' : time.format(entry.timestamp);
+                  if (entry.timestamp !== null) stamp.dateTime = new Date(entry.timestamp).toISOString();
+                  const level = document.createElement('span');
+                  const [label, color] = levels[entry.priority] || ['—', 'secondary'];
+                  level.className = `badge align-self-start bg-${color}`;
+                  level.style.justifySelf = 'start';
+                  level.textContent = label;
+                  const service = document.createElement('span');
+                  service.className = 'small text-muted';
+                  service.textContent = entry.service;
+                  const message = document.createElement('span');
+                  message.className = 'tor-log-message font-monospace small';
+                  message.textContent = entry.message;
+                  row.append(stamp, level, service, message);
+                  rows.append(row);
+                }
+                if (!matching.length) {
+                  const empty = document.createElement('li');
+                  empty.className = 'p-3 text-muted';
+                  empty.textContent = entries.length ? 'No entries match these filters.' : 'No journal entries yet.';
+                  rows.append(empty);
+                }
+                output.replaceChildren(rows);
+                if (atEnd && !query && !source.value) output.scrollTop = output.scrollHeight;
+                snapshot = next;
+              }
+              const count = matching.length === entries.length ? entries.length : `${matching.length} of ${entries.length}`;
+              status.textContent = `${count} ${entries.length === 1 ? 'entry' : 'entries'}${live.checked ? ' · Live' : ''}`;
+            }
+
+            function cancel() {
+              clearTimeout(timer);
+              request?.abort();
+            }
+
+            async function refresh() {
+              cancel();
+              if (!form.reportValidity()) return;
+              const pending = new AbortController();
+              request = pending;
+              const url = new URL(panel.dataset.route, window.location.href);
+              url.searchParams.set('journal', '1');
+              url.searchParams.set('lines', lines.value);
+              try {
+                const response = await fetch(url, { signal: pending.signal, cache: 'no-store' });
+                const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+                const payload = page.getElementById('tor-journal-data');
+                if (!response.ok || !payload) throw new Error('Could not load logs. Check that you are still signed in.');
+                const result = JSON.parse(payload.content.textContent);
+                if (result.error) throw new Error(result.error);
+                if (!Array.isArray(result.entries)) throw new Error('Could not read log entries.');
+                if (pending.signal.aborted) return;
+                entries = result.entries;
+                render();
+              } catch (error) {
+                if (!pending.signal.aborted) status.textContent = error.message || 'Could not load logs.';
+              } finally {
+                if (live.checked && !pending.signal.aborted) timer = setTimeout(refresh, 3000);
+              }
+            }
+
+            form.addEventListener('submit', event => { event.preventDefault(); refresh(); });
+            filter.addEventListener('input', render);
+            source.addEventListener('change', render);
+            live.addEventListener('change', () => { if (live.checked) refresh(); else { cancel(); render(); } });
+            window.addEventListener('pagehide', cancel);
+            render();
+          })();
+        </script>
       <?php elseif ($tab === 'routing' && $data !== null): ?>
         <?php $policy = $data['policy']; ?>
         <div class="d-flex flex-wrap gap-2 align-items-center mb-3">

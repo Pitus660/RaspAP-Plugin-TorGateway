@@ -7,7 +7,7 @@ Choose which clients of a routed RaspAP Wi-Fi hotspot use Tor from the RaspAP si
 Use a native Raspberry Pi OS or Debian installation with systemd, a routed RaspAP hotspot, and RaspAP authentication enabled. Debian 12 and 13 are the target platforms. Run the initial setup once over SSH.
 
 ```bash
-sudo apt install --no-install-recommends tor nftables iw iproute2 python3 php-cli git curl sudo
+sudo apt install --no-install-recommends tor tor-geoipdb nftables iw iproute2 python3 php-cli git curl sudo
 git clone https://github.com/Pitus660/RaspAP-Plugin-TorGateway.git
 cd RaspAP-Plugin-TorGateway
 sudo bash install.sh
@@ -30,11 +30,11 @@ Use **Tor Gateway → About** to check the installed version and install newer p
 
 ## Circuits and logs
 
-Open **Tor Gateway → Circuits** as a RaspAP administrator to view the gateway's current circuits and each relay's nickname and fingerprint in path order. Standard three-hop exit circuits show the guard, middle, and exit roles.
+Open **Tor Gateway → Circuits** as a RaspAP administrator to see the countries of exit relays in use. The first path shows the gateway, each relay's country and advertised IP addresses, and the public internet. Other exit paths are expandable. Relay countries are approximate and come from Tor's local GeoIP data or a cached copy of the public Tor Metrics relay catalog. The catalog request contains no circuit or relay identifiers.
 
 **Request new circuit** asks Tor to use fresh circuits for future connections from devices using the gateway. Existing connections keep their circuits. Tor can rate-limit requests and may pick a relay it has used before.
 
-Open **Tor Gateway → Logs** for recent messages from the Tor Gateway and firewall services. Select **Refresh logs** to check for new entries.
+Open **Tor Gateway → Logs** for recent messages from the Tor Gateway and firewall services. Each row shows browser-local time, severity, and service. Use the service filter and text search to narrow the list, or turn on **Live refresh** to follow new entries.
 
 ## Scope and troubleshooting
 

@@ -1,4 +1,6 @@
 """Manage Tor forwarding for a single routed RaspAP hotspot."""
+from collections import Counter
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import ipaddress
@@ -12,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 STATE = Path("/var/lib/raspap-tor-gateway")
 POLICY = STATE / "policy.json"
@@ -23,6 +26,7 @@ IP = "/usr/sbin/ip"
 IW = "/usr/sbin/iw"
 SYSTEMCTL = "/usr/bin/systemctl"
 JOURNALCTL = "/usr/bin/journalctl"
+CURL = "/usr/bin/curl"
 SERVICE = "raspap-tor-gateway.service"
 FIREWALL_SERVICE = "raspap-tor-gateway-firewall.service"
 TABLE = "raspap_tor_gateway"
@@ -32,6 +36,9 @@ MODES = {"off", "selected", "all"}
 MAC = re.compile(r"(?:[a-f0-9]{2}:){5}[a-f0-9]{2}")
 INTERFACE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}")
 RELAY = re.compile(r"\$([a-fA-F0-9]{40})(?:[~=]([a-zA-Z0-9]{1,19}))?")
+COUNTRY = re.compile(r"[a-zA-Z]{2}")
+PUBLIC_CIRCUITS = {"GENERAL", "CONFLUX_LINKED", "CONFLUX_UNLINKED"}
+COUNTRY_CATALOG = "https://onionoo.torproject.org/details?type=relay&fields=fingerprint,country"
 TAILNET_RANGES = tuple(map(ipaddress.IPv4Network, (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
 )))
@@ -244,7 +251,8 @@ def control_reply(response):
                 items.append(entry[1:] if entry.startswith("..") else entry)
 
 
-def tor_command(command):
+@contextmanager
+def tor_controller():
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(TOR_RUN / "control.authcookie", flags), "rb") as auth:
         metadata = os.fstat(auth.fileno())
@@ -262,11 +270,19 @@ def tor_command(command):
             control.sendall(f"AUTHENTICATE {cookie.hex()}\r\n".encode())
             if control_reply(response)[0] != 250:
                 raise ValueError("Could not authenticate to the Tor control socket.")
-            control.sendall(f"{command}\r\n".encode())
-            code, items = control_reply(response)
-            if code != 250:
-                raise ValueError(f"Tor rejected the request (control status {code}).")
-            return items
+            def command(request):
+                control.sendall(f"{request}\r\n".encode())
+                code, items = control_reply(response)
+                if code != 250:
+                    raise ValueError(f"Tor rejected the request (control status {code}).")
+                return items
+
+            yield command
+
+
+def tor_command(command):
+    with tor_controller() as send:
+        return send(command)
 
 
 def bootstrap_progress(items):
@@ -302,7 +318,7 @@ def parse_circuits(items):
                 identity, name = match.groups()
                 relays.append({"fingerprint": identity.upper(), "name": name or ""})
         purpose = metadata.get("PURPOSE", "")
-        is_public_path = purpose == "GENERAL" and len(relays) == 3 and not (
+        is_public_path = purpose in PUBLIC_CIRCUITS and len(relays) >= 3 and not (
             {"IS_INTERNAL", "ONEHOP_TUNNEL"} & set(metadata.get("BUILD_FLAGS", "").split(","))
         )
         circuits.append({"id": fields[0], "status": fields[1], "purpose": purpose,
@@ -310,14 +326,120 @@ def parse_circuits(items):
     return sorted(circuits, key=lambda circuit: int(circuit["id"]), reverse=True)
 
 
+def control_value(items, key):
+    prefix = key + "="
+    return next((item[len(prefix):] for item in items if item.startswith(prefix)), "")
+
+
+def relay_details(command, identity, geoip):
+    addresses = []
+    country = None
+    try:
+        for line in command("GETINFO ns/id/" + identity):
+            fields = line.split()
+            # Microdescriptor and plain consensuses both end the r line with IP ORPort DirPort.
+            if fields[:1] == ["r"] and len(fields) >= 8:
+                addresses.append(str(ipaddress.IPv4Address(fields[-3])))
+            elif len(fields) == 2 and fields[0] == "a" and fields[1].startswith("["):
+                addresses.append(str(ipaddress.IPv6Address(fields[1][1:].split("]", 1)[0])))
+        if geoip and addresses:
+            key = "ip-to-country/" + addresses[0]
+            code = control_value(command("GETINFO " + key), key)
+            if COUNTRY.fullmatch(code):
+                country = code.upper()
+    except ValueError:
+        pass
+    return {"addresses": addresses, "country": country}
+
+
+def catalog_countries():
+    # This fixed public catalog request does not include any circuit, relay, or client data.
+    cache = STATE / "relay-countries.json"
+    try:
+        previous = json.loads(cache.read_text())
+    except (OSError, ValueError):
+        previous = {}
+    now = int(time.time())
+    if previous.get("refresh_after", 0) > now:
+        return previous["countries"]
+
+    countries = previous.get("countries", {})
+    retry = 300
+    try:
+        response = run(CURL, "--disable", "--proto", "=https", "--fail", "--silent", "--show-error",
+                       "--max-time", "4", "--max-filesize", "2097152", COUNTRY_CATALOG)
+        records = json.loads(response.stdout)["relays"]
+        current = {}
+        for record in records:
+            identity = record.get("fingerprint", "")
+            country = record.get("country", "")
+            if re.fullmatch(r"[a-fA-F0-9]{40}", identity) and COUNTRY.fullmatch(country):
+                current[identity.upper()] = country.upper()
+        if current:
+            countries, retry = current, 43200
+    except (KeyError, TypeError, AttributeError, ValueError, OSError, subprocess.SubprocessError):
+        pass
+
+    with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False) as pending:
+        path = Path(pending.name)
+        try:
+            json.dump({"refresh_after": now + retry, "countries": countries}, pending)
+            pending.close()
+            path.replace(cache)
+        finally:
+            path.unlink(missing_ok=True)
+    return countries
+
+
+def active_streams(items):
+    # Destinations from stream-status are intentionally discarded.
+    return Counter(parts[2] for line in items if len(parts := line.split(maxsplit=3)) >= 3
+                   and parts[1] == "SUCCEEDED" and parts[2] != "0")
+
+
+def highlight_exits(circuits, streams):
+    exits = [circuit for circuit in circuits if circuit["public_path"] and circuit["status"] == "BUILT"]
+    for circuit in circuits:
+        circuit["streams"] = streams[circuit["id"]]
+    exits.sort(key=lambda circuit: circuit["streams"], reverse=True)
+    in_use = [circuit for circuit in exits if circuit["streams"]]
+    return exits, in_use or exits, bool(in_use)
+
+
 def circuit_status():
     if saved_policy()["mode"] == "off":
         return {"progress": None, "circuits": [], "issue": "Tor routing is off."}
+    details = {}
     try:
-        items = tor_command("GETINFO status/bootstrap-phase circuit-status")
+        with tor_controller() as command:
+            items = command("GETINFO status/bootstrap-phase circuit-status")
+            progress = bootstrap_progress(items)
+            circuits = parse_circuits(items)
+            streams = active_streams(command("GETINFO stream-status")) if progress == 100 else Counter()
+            exits, featured, in_use = highlight_exits(circuits, streams)
+            # Resolve exit paths first, then other paths. Deduplicate shared relays.
+            identities = dict.fromkeys(relay["fingerprint"] for circuit in exits + circuits for relay in circuit["relays"])
+            if identities:
+                key = "ip-to-country/ipv4-available"
+                geoip = control_value(command("GETINFO " + key), key) == "1"
+                for identity in identities:
+                    details[identity] = relay_details(command, identity, geoip)
     except OSError:
         return {"progress": None, "circuits": [], "issue": "Tor's control socket is unavailable. Check Logs."}
-    return {"progress": bootstrap_progress(items), "circuits": parse_circuits(items), "issue": None}
+    if any(not detail["country"] for detail in details.values()):
+        try:
+            fallback = catalog_countries()
+        except OSError:
+            fallback = {}
+    else:
+        fallback = {}
+    for circuit in circuits:
+        for relay in circuit["relays"]:
+            identity = relay["fingerprint"]
+            relay.update(details[identity])
+            relay["country"] = relay["country"] or fallback.get(identity)
+    return {"progress": progress, "circuits": circuits, "exits": exits, "featured": featured,
+            "in_use": in_use, "issue": None}
 
 
 def new_circuit():
@@ -330,10 +452,26 @@ def new_circuit():
     return {"message": "New circuit requested for future connections."}
 
 
-def service_logs():
-    journal = run(JOURNALCTL, "--no-pager", "--quiet", "--utc", "--output=short-iso",
-                  "--lines=120", "--unit", SERVICE, "--unit", FIREWALL_SERVICE)
-    return {"logs": journal.stdout[-65536:]}
+def service_logs(limit=100):
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("Choose between 1 and 500 journal entries.")
+    journal = run(JOURNALCTL, "--no-pager", "--quiet", "--output=json",
+                  "--output-fields=__REALTIME_TIMESTAMP,PRIORITY,MESSAGE,_SYSTEMD_UNIT,UNIT",
+                  f"--lines={limit}", "--unit", SERVICE, "--unit", FIREWALL_SERVICE)
+    entries = []
+    for line in journal.stdout.splitlines():
+        record = json.loads(line)
+        message = record.get("MESSAGE")
+        unit = record.get("UNIT") or record.get("_SYSTEMD_UNIT")
+        timestamp = record.get("__REALTIME_TIMESTAMP")
+        priority = record.get("PRIORITY")
+        entries.append({
+            "timestamp": int(timestamp) // 1000 if isinstance(timestamp, str) and timestamp.isdecimal() else None,
+            "priority": int(priority) if isinstance(priority, str) and re.fullmatch(r"[0-7]", priority) else None,
+            "service": "Firewall" if unit == FIREWALL_SERVICE else "Tor Gateway",
+            "message": message if isinstance(message, str) else "[Non-text or oversized journal entry]",
+        })
+    return {"entries": entries}
 
 
 def status():
@@ -359,6 +497,13 @@ def status():
             "state": state, "progress": progress, "devices": devices(interface, policy["clients"])}
 
 
+@contextmanager
+def policy_lock():
+    with (STATE / "policy.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
 def web():
     request = json.loads(sys.stdin.buffer.read(32769))
     if not isinstance(request, dict):
@@ -368,38 +513,38 @@ def web():
         return status()
     if action == "circuits":
         return circuit_status()
-    if action == "new-circuit":
-        return new_circuit()
     if action == "logs":
-        return service_logs()
-    if action != "save":
-        raise ValueError("Invalid action.")
-    interface, issue = hotspot()
-    request["interface"] = interface
-    if request.get("mode") in ("off", "all"):
-        request["clients"] = saved_policy()["clients"]
-    policy = normalize(request)
-    if policy["mode"] != "off" and issue:
-        raise ValueError(issue)
-    save(policy)
-    operation = "stop" if policy["mode"] == "off" else "start"
-    result = run(SYSTEMCTL, "--no-block", operation, SERVICE, check=False)
-    if result.returncode:
-        raise ValueError("Routing saved, but systemd could not change Tor's state. Check the service log.")
-    return {"message": "Tor routing settings saved."}
+        return service_logs(request.get("limit", 100))
+    with policy_lock():
+        if action == "new-circuit":
+            return new_circuit()
+        if action != "save":
+            raise ValueError("Invalid action.")
+        interface, issue = hotspot()
+        request["interface"] = interface
+        if request.get("mode") in ("off", "all"):
+            request["clients"] = saved_policy()["clients"]
+        policy = normalize(request)
+        if policy["mode"] != "off" and issue:
+            raise ValueError(issue)
+        save(policy)
+        operation = "stop" if policy["mode"] == "off" else "start"
+        result = run(SYSTEMCTL, "--no-block", operation, SERVICE, check=False)
+        if result.returncode:
+            raise ValueError("Routing saved, but systemd could not change Tor's state. Check the service log.")
+        return {"message": "Tor routing settings saved."}
 
 
 def main():
     if sys.argv[1:] == ["enabled"]:
         return int(saved_policy()["mode"] == "off")
-    with (STATE / "policy.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if sys.argv[1:] == ["restore"]:
+    if sys.argv[1:] == ["restore"]:
+        with policy_lock():
             apply_rules(saved_policy())
-        elif sys.argv[1:] == ["web"]:
-            print(json.dumps(web()))
-        else:
-            raise ValueError("Invalid gateway command.")
+    elif sys.argv[1:] == ["web"]:
+        print(json.dumps(web()))
+    else:
+        raise ValueError("Invalid gateway command.")
     return 0
 
 

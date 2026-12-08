@@ -27,5 +27,5 @@ items = gateway.tor_command("GETINFO status/bootstrap-phase circuit-status")
 assert gateway.bootstrap_progress(items) == 0
 assert gateway.parse_circuits(items) == []
 assert gateway.tor_command("SIGNAL NEWNYM") == ["OK"]
-assert isinstance(gateway.service_logs()["logs"], str)
+assert isinstance(gateway.service_logs()["entries"], list)
 PY
