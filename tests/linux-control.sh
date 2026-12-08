@@ -10,7 +10,8 @@ cleanup() {
 trap cleanup EXIT
 
 chown debian-tor:debian-tor "$work"
-runuser -u debian-tor -- /usr/bin/tor --defaults-torrc /dev/null -f /dev/null \
+install -o debian-tor -g debian-tor -m 0600 /dev/null "$work/empty-torrc"
+runuser -u debian-tor -- /usr/bin/tor --defaults-torrc "$work/empty-torrc" -f "$work/empty-torrc" \
     --DisableNetwork 1 --SocksPort 0 --DataDirectory "$work" \
     --ControlSocket "$work/control" --CookieAuthentication 1 \
     --CookieAuthFile "$work/control.authcookie" --RunAsDaemon 1 --PidFile "$work/pid"
