@@ -1,0 +1,9 @@
+ClientOnly 1
+SocksPort 0
+TransPort 0.0.0.0:19040 IsolateClientAddr
+DNSPort 0.0.0.0:19053 IsolateClientAddr
+ControlSocket /run/raspap-tor-gateway/control
+CookieAuthentication 1
+CookieAuthFile /run/raspap-tor-gateway/control.authcookie
+DataDirectory /var/lib/raspap-tor-gateway-tor
+Log notice stdout

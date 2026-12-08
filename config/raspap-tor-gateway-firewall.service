@@ -1,0 +1,15 @@
+[Unit]
+Description=Restore RaspAP Tor Gateway firewall
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service nftables.service
+Before=network-pre.target hostapd.service shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I /usr/local/share/raspap-tor-gateway/current/libexec/gateway.py restore
+
+[Install]
+WantedBy=multi-user.target

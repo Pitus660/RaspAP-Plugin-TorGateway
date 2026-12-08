@@ -1,0 +1,24 @@
+[Unit]
+Description=Tor client for the RaspAP hotspot
+Requires=raspap-tor-gateway-firewall.service
+After=raspap-tor-gateway-firewall.service network.target
+
+[Service]
+Type=simple
+User=debian-tor
+Group=debian-tor
+RuntimeDirectory=raspap-tor-gateway
+RuntimeDirectoryMode=0700
+StateDirectory=raspap-tor-gateway-tor
+StateDirectoryMode=0700
+ExecCondition=+/usr/bin/python3 -I /usr/local/share/raspap-tor-gateway/current/libexec/gateway.py enabled
+ExecStart=/usr/bin/tor -f /usr/local/share/raspap-tor-gateway/current/config/torrc
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

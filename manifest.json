@@ -1,0 +1,14 @@
+{
+  "name": "Tor Gateway",
+  "version": "v1.0.0",
+  "description": "Route all or selected hotspot clients through Tor.",
+  "author": "Tor Gateway contributors",
+  "plugin_uri": "https://github.com/Pitus660/RaspAP-Plugin-TorGateway",
+  "plugin_docs": "https://github.com/Pitus660/RaspAP-Plugin-TorGateway#readme",
+  "license": "GPL-3.0-only",
+  "namespace": "RaspAP\\Plugins\\TorGateway",
+  "default_locale": "en_US",
+  "icon": "fas fa-user-shield",
+  "install_path": "plugins",
+  "manifest_version": "1.0"
+}
